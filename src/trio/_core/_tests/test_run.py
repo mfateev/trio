@@ -3022,3 +3022,166 @@ def test_trio_context_detection() -> None:
             await _core.wait_task_rescheduled(inner_abort)
 
     _core.run(main)
+
+
+# Tests for deterministic scheduling support
+# These tests verify the deterministic=True and random_seed parameters to trio.run()
+
+
+def test_deterministic_scheduling_same_seed_same_order() -> None:
+    """Running with the same seed should produce identical task execution order."""
+
+    async def record_task(name: str, order: list[str]) -> None:
+        order.append(f"{name}-start")
+        await _core.checkpoint()
+        order.append(f"{name}-end")
+
+    async def main(order: list[str]) -> None:
+        async with _core.open_nursery() as nursery:
+            for i in range(5):
+                nursery.start_soon(record_task, f"t{i}", order)
+
+    order1: list[str] = []
+    _core.run(main, order1, deterministic=True, random_seed=12345)
+
+    order2: list[str] = []
+    _core.run(main, order2, deterministic=True, random_seed=12345)
+
+    assert order1 == order2, "Same seed should produce identical execution order"
+
+
+def test_deterministic_scheduling_different_seed_different_order() -> None:
+    """Running with different seeds should (likely) produce different task execution order."""
+
+    async def record_task(name: str, order: list[str]) -> None:
+        order.append(f"{name}-start")
+        await _core.checkpoint()
+        order.append(f"{name}-end")
+
+    async def main(order: list[str]) -> None:
+        async with _core.open_nursery() as nursery:
+            for i in range(5):
+                nursery.start_soon(record_task, f"t{i}", order)
+
+    order1: list[str] = []
+    _core.run(main, order1, deterministic=True, random_seed=12345)
+
+    order2: list[str] = []
+    _core.run(main, order2, deterministic=True, random_seed=99999)
+
+    # With 5 tasks, two different seeds should almost certainly produce different orders
+    assert order1 != order2, "Different seeds should produce different execution order"
+
+
+def test_deterministic_scheduling_reproducible_across_multiple_runs() -> None:
+    """Deterministic scheduling should be reproducible across many runs."""
+
+    async def record_task(name: str, order: list[str]) -> None:
+        order.append(name)
+        await _core.checkpoint()
+
+    async def main(order: list[str]) -> None:
+        async with _core.open_nursery() as nursery:
+            for i in range(10):
+                nursery.start_soon(record_task, f"t{i}", order)
+
+    # Run the same test multiple times with the same seed
+    reference_order: list[str] = []
+    _core.run(main, reference_order, deterministic=True, random_seed=42)
+
+    for _ in range(5):
+        order: list[str] = []
+        _core.run(main, order, deterministic=True, random_seed=42)
+        assert order == reference_order
+
+
+def test_deterministic_scheduling_parallel_isolation() -> None:
+    """Parallel runs in different threads should be isolated and deterministic."""
+
+    async def record_task(name: str, order: list[str]) -> None:
+        order.append(name)
+        await _core.checkpoint()
+
+    async def main(order: list[str]) -> None:
+        async with _core.open_nursery() as nursery:
+            for i in range(5):
+                nursery.start_soon(record_task, f"t{i}", order)
+
+    def run_deterministic(seed: int) -> list[str]:
+        order: list[str] = []
+        _core.run(main, order, deterministic=True, random_seed=seed)
+        return order
+
+    # Run in parallel threads with same seed
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        # Submit 4 runs: 2 with seed 42, 2 with seed 999
+        futures = [
+            executor.submit(run_deterministic, 42),
+            executor.submit(run_deterministic, 42),
+            executor.submit(run_deterministic, 999),
+            executor.submit(run_deterministic, 999),
+        ]
+        results = [f.result() for f in futures]
+
+    # Same seed runs should have identical order
+    assert results[0] == results[1], "Same seed in parallel should produce same order"
+    assert results[2] == results[3], "Same seed in parallel should produce same order"
+
+    # Different seeds should have different order
+    assert results[0] != results[2], "Different seeds should produce different order"
+
+
+def test_deterministic_scheduling_with_mock_clock() -> None:
+    """Deterministic scheduling should work correctly with MockClock."""
+    from ...testing import MockClock
+
+    async def record_task(name: str, order: list[str]) -> None:
+        order.append(f"{name}-start")
+        await sleep(1)  # Use trio.sleep with mock clock
+        order.append(f"{name}-end")
+
+    async def main(order: list[str]) -> None:
+        async with _core.open_nursery() as nursery:
+            for i in range(3):
+                nursery.start_soon(record_task, f"t{i}", order)
+
+    clock = MockClock(autojump_threshold=0)
+
+    order1: list[str] = []
+    _core.run(main, order1, clock=clock, deterministic=True, random_seed=42)
+
+    # Reset clock for second run
+    clock2 = MockClock(autojump_threshold=0)
+
+    order2: list[str] = []
+    _core.run(main, order2, clock=clock2, deterministic=True, random_seed=42)
+
+    assert order1 == order2, "Deterministic + MockClock should be reproducible"
+
+
+def test_deterministic_false_is_default() -> None:
+    """Without deterministic=True, behavior should be non-deterministic (default)."""
+
+    async def trivial() -> int:
+        return 42
+
+    # Should work without deterministic parameter
+    result = _core.run(trivial)
+    assert result == 42
+
+
+def test_random_seed_without_deterministic() -> None:
+    """random_seed should still work even without deterministic=True.
+
+    The seed will affect the non-deterministic shuffle probability but
+    will be seeded consistently.
+    """
+
+    async def trivial() -> int:
+        return 42
+
+    # Should not raise an error
+    result = _core.run(trivial, random_seed=12345)
+    assert result == 42

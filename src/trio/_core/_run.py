@@ -1823,6 +1823,12 @@ class Runner:  # type: ignore[explicit-any]
     is_guest: bool = False
     guest_tick_scheduled: bool = False
 
+    # Deterministic scheduling support (for workflow engines like Temporal)
+    # When True, task scheduling order is deterministic based on task creation
+    # order and the seeded _random instance, enabling reproducible execution.
+    deterministic: bool = False
+    _random: random.Random = attrs.Factory(random.Random)
+
     def force_guest_tick_asap(self) -> None:
         if self.guest_tick_scheduled:
             return
@@ -2394,6 +2400,8 @@ def setup_runner(
     instruments: Sequence[Instrument],
     restrict_keyboard_interrupt_to_checkpoints: bool,
     strict_exception_groups: bool,
+    deterministic: bool = False,
+    random_seed: int | None = None,
 ) -> Runner:
     """Create a Runner object and install it as the GLOBAL_RUN_CONTEXT."""
     # It wouldn't be *hard* to support nested calls to run(), but I can't
@@ -2416,7 +2424,13 @@ def setup_runner(
         system_context=system_context,
         ki_manager=ki_manager,
         strict_exception_groups=strict_exception_groups,
+        deterministic=deterministic,
     )
+
+    # Seed the per-runner RNG if requested
+    if random_seed is not None:
+        runner._random.seed(random_seed)
+
     runner.asyncgens.install_hooks(runner)
 
     # This is where KI protection gets enabled, so we want to do it early - in
@@ -2434,6 +2448,8 @@ def run(
     instruments: Sequence[Instrument] = (),
     restrict_keyboard_interrupt_to_checkpoints: bool = False,
     strict_exception_groups: bool = True,
+    deterministic: bool = False,
+    random_seed: int | None = None,
 ) -> RetT:
     """Run a Trio-flavored async function, and return the result.
 
@@ -2495,6 +2511,18 @@ def run(
           on the level of individual nurseries. Setting it to False will be deprecated
           and ultimately removed in a future version of Trio.
 
+      deterministic (bool): If True, enables deterministic task scheduling. Tasks
+          are scheduled in a reproducible order based on their creation order and
+          the runner's seeded RNG. This is useful for workflow engines (like
+          Temporal) that need to replay execution with identical results. When
+          running multiple deterministic runs in parallel (in different threads),
+          each run is isolated and uses its own RNG instance. Default is False.
+
+      random_seed (int): Seed for the per-runner random number generator used in
+          deterministic scheduling. Only meaningful when ``deterministic=True``.
+          Using the same seed produces identical task scheduling order across runs.
+          If not specified, the RNG uses its default (non-deterministic) seed.
+
     Returns:
       Whatever ``async_fn`` returns.
 
@@ -2526,6 +2554,8 @@ def run(
         instruments,
         restrict_keyboard_interrupt_to_checkpoints,
         strict_exception_groups,
+        deterministic,
+        random_seed,
     )
 
     prev_library, sniffio_library.name = sniffio_library.name, "trio"
@@ -2564,6 +2594,8 @@ def start_guest_run(  # type: ignore[explicit-any]
     instruments: Sequence[Instrument] = (),
     restrict_keyboard_interrupt_to_checkpoints: bool = False,
     strict_exception_groups: bool = True,
+    deterministic: bool = False,
+    random_seed: int | None = None,
 ) -> None:
     """Start a "guest" run of Trio on top of some other "host" event loop.
 
@@ -2641,6 +2673,8 @@ def start_guest_run(  # type: ignore[explicit-any]
         instruments,
         restrict_keyboard_interrupt_to_checkpoints,
         strict_exception_groups,
+        deterministic,
+        random_seed,
     )
     runner.is_guest = True
     runner.guest_tick_scheduled = True
@@ -2832,18 +2866,21 @@ def unrolled_run(
             # task._notify_queues.)
             batch = list(runner.runq)
             runner.runq.clear()
-            if _ALLOW_DETERMINISTIC_SCHEDULING:
-                # We're running under Hypothesis, and pytest-trio has patched
-                # this in to make the scheduler deterministic and avoid flaky
-                # tests. It's not worth the (small) performance cost in normal
-                # operation, since we'll shuffle the list and _r is only
-                # seeded for tests.
+            if runner.deterministic:
+                # Deterministic scheduling mode: explicitly enabled via
+                # trio.run(deterministic=True). Uses per-runner RNG for
+                # isolated, reproducible execution (e.g., workflow engines).
+                batch.sort(key=lambda t: t._counter)
+                runner._random.shuffle(batch)
+            elif _ALLOW_DETERMINISTIC_SCHEDULING:
+                # Legacy Hypothesis integration: uses global RNG for backward
+                # compatibility with register_random(_r).
                 batch.sort(key=lambda t: t._counter)
                 _r.shuffle(batch)
             else:
                 # 50% chance of reversing the batch, this way each task
                 # can appear before/after any other task.
-                if _r.random() < 0.5:
+                if runner._random.random() < 0.5:
                     batch.reverse()
             while batch:
                 task = batch.pop()

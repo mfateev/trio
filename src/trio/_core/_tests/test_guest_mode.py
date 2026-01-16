@@ -753,3 +753,58 @@ def test_guest_mode_asyncgens_garbage_collection() -> None:
     aiotrio_run(trio_main, host_uses_signal_set_wakeup_fd=True)
 
     assert record == {("asyncio", "asyncio", True), ("trio", "trio", True)}
+
+
+def test_guest_mode_deterministic_scheduling() -> None:
+    """Test that start_guest_run() works with deterministic scheduling."""
+
+    def run_deterministic_guest(seed: int) -> list[str]:
+        todo: queue.Queue[tuple[str, Outcome[list[str]] | Callable[[], object]]] = (
+            queue.Queue()
+        )
+
+        def run_sync_soon_threadsafe(fn: Callable[[], object]) -> None:
+            todo.put(("run", fn))
+
+        def done_callback(outcome: Outcome[list[str]]) -> None:
+            todo.put(("unwrap", outcome))
+
+        order: list[str] = []
+
+        async def trio_main(in_host: InHost) -> list[str]:
+            async def record_task(name: str) -> None:
+                order.append(name)
+                await trio.lowlevel.checkpoint()
+
+            async with trio.open_nursery() as nursery:
+                for i in range(5):
+                    nursery.start_soon(record_task, f"t{i}")
+
+            return order
+
+        trio.lowlevel.start_guest_run(
+            trio_main,
+            run_sync_soon_threadsafe,
+            run_sync_soon_threadsafe=run_sync_soon_threadsafe,
+            done_callback=done_callback,
+            deterministic=True,
+            random_seed=seed,
+        )
+
+        while True:
+            op, obj = todo.get()
+            if op == "run":
+                assert not isinstance(obj, Outcome)
+                obj()
+            elif op == "unwrap":
+                assert isinstance(obj, Outcome)
+                return obj.unwrap()
+
+    # Same seed should produce same order
+    order1 = run_deterministic_guest(42)
+    order2 = run_deterministic_guest(42)
+    assert order1 == order2, "Same seed should produce identical order in guest mode"
+
+    # Different seed should produce different order
+    order3 = run_deterministic_guest(999)
+    assert order1 != order3, "Different seeds should produce different order"
