@@ -3185,3 +3185,80 @@ def test_random_seed_without_deterministic() -> None:
     # Should not raise an error
     result = _core.run(trivial, random_seed=12345)
     assert result == 42
+
+
+def test_fifo_scheduling_creation_order() -> None:
+    """With fifo=True, tasks should run in creation order."""
+
+    async def record_task(name: str, order: list[str]) -> None:
+        order.append(f"{name}-start")
+        await _core.checkpoint()
+        order.append(f"{name}-end")
+
+    async def main(order: list[str]) -> None:
+        async with _core.open_nursery() as nursery:
+            nursery.start_soon(record_task, "t0", order)
+            nursery.start_soon(record_task, "t1", order)
+            nursery.start_soon(record_task, "t2", order)
+            nursery.start_soon(record_task, "t3", order)
+            nursery.start_soon(record_task, "t4", order)
+
+    order: list[str] = []
+    _core.run(main, order, deterministic=True, fifo=True)
+
+    # With FIFO, tasks should start in creation order (t0, t1, t2, t3, t4)
+    starts = [x for x in order if x.endswith("-start")]
+    assert starts == ["t0-start", "t1-start", "t2-start", "t3-start", "t4-start"]
+
+
+def test_fifo_scheduling_reproducible() -> None:
+    """FIFO scheduling should be reproducible across multiple runs."""
+
+    async def record_task(name: str, order: list[str]) -> None:
+        order.append(name)
+        await _core.checkpoint()
+
+    async def main(order: list[str]) -> None:
+        async with _core.open_nursery() as nursery:
+            for i in range(10):
+                nursery.start_soon(record_task, f"t{i}", order)
+
+    # Run multiple times - should always be identical
+    orders = []
+    for _ in range(5):
+        order: list[str] = []
+        _core.run(main, order, deterministic=True, fifo=True)
+        orders.append(order)
+
+    # All runs should produce identical order
+    for i in range(1, len(orders)):
+        assert orders[i] == orders[0], "FIFO should always produce same order"
+
+
+def test_fifo_vs_deterministic_different_order() -> None:
+    """FIFO mode should produce different order than shuffled deterministic mode."""
+
+    async def record_task(name: str, order: list[str]) -> None:
+        order.append(name)
+        await _core.checkpoint()
+
+    async def main(order: list[str]) -> None:
+        async with _core.open_nursery() as nursery:
+            for i in range(10):
+                nursery.start_soon(record_task, f"t{i}", order)
+
+    # Run with FIFO
+    fifo_order: list[str] = []
+    _core.run(main, fifo_order, deterministic=True, fifo=True)
+
+    # Run with shuffled deterministic (various seeds)
+    # At least one seed should produce different order than FIFO
+    found_different = False
+    for seed in [1, 42, 999, 12345]:
+        shuffled_order: list[str] = []
+        _core.run(main, shuffled_order, deterministic=True, random_seed=seed)
+        if shuffled_order != fifo_order:
+            found_different = True
+            break
+
+    assert found_different, "FIFO should differ from at least one shuffled order"

@@ -1827,6 +1827,10 @@ class Runner:  # type: ignore[explicit-any]
     # When True, task scheduling order is deterministic based on task creation
     # order and the seeded _random instance, enabling reproducible execution.
     deterministic: bool = False
+    # When True (and deterministic=True), use strict FIFO ordering by task
+    # creation order instead of shuffling. This ensures task scheduling order
+    # depends only on the order tasks were created, not on random selection.
+    fifo: bool = False
     _random: random.Random = attrs.Factory(random.Random)
 
     def force_guest_tick_asap(self) -> None:
@@ -2401,6 +2405,7 @@ def setup_runner(
     restrict_keyboard_interrupt_to_checkpoints: bool,
     strict_exception_groups: bool,
     deterministic: bool = False,
+    fifo: bool = False,
     random_seed: int | None = None,
 ) -> Runner:
     """Create a Runner object and install it as the GLOBAL_RUN_CONTEXT."""
@@ -2425,6 +2430,7 @@ def setup_runner(
         ki_manager=ki_manager,
         strict_exception_groups=strict_exception_groups,
         deterministic=deterministic,
+        fifo=fifo,
     )
 
     # Seed the per-runner RNG if requested
@@ -2449,6 +2455,7 @@ def run(
     restrict_keyboard_interrupt_to_checkpoints: bool = False,
     strict_exception_groups: bool = True,
     deterministic: bool = False,
+    fifo: bool = False,
     random_seed: int | None = None,
 ) -> RetT:
     """Run a Trio-flavored async function, and return the result.
@@ -2518,10 +2525,17 @@ def run(
           running multiple deterministic runs in parallel (in different threads),
           each run is isolated and uses its own RNG instance. Default is False.
 
+      fifo (bool): If True (requires ``deterministic=True``), use strict FIFO
+          ordering by task creation order instead of seeded random shuffling.
+          Tasks are scheduled in the exact order they were created, making the
+          scheduling order depend only on program structure, not on random
+          selection. Default is False.
+
       random_seed (int): Seed for the per-runner random number generator used in
-          deterministic scheduling. Only meaningful when ``deterministic=True``.
-          Using the same seed produces identical task scheduling order across runs.
-          If not specified, the RNG uses its default (non-deterministic) seed.
+          deterministic scheduling. Only meaningful when ``deterministic=True``
+          and ``fifo=False``. Using the same seed produces identical task
+          scheduling order across runs. If not specified, the RNG uses its
+          default (non-deterministic) seed.
 
     Returns:
       Whatever ``async_fn`` returns.
@@ -2555,6 +2569,7 @@ def run(
         restrict_keyboard_interrupt_to_checkpoints,
         strict_exception_groups,
         deterministic,
+        fifo,
         random_seed,
     )
 
@@ -2595,6 +2610,7 @@ def start_guest_run(  # type: ignore[explicit-any]
     restrict_keyboard_interrupt_to_checkpoints: bool = False,
     strict_exception_groups: bool = True,
     deterministic: bool = False,
+    fifo: bool = False,
     random_seed: int | None = None,
 ) -> None:
     """Start a "guest" run of Trio on top of some other "host" event loop.
@@ -2674,6 +2690,7 @@ def start_guest_run(  # type: ignore[explicit-any]
         restrict_keyboard_interrupt_to_checkpoints,
         strict_exception_groups,
         deterministic,
+        fifo,
         random_seed,
     )
     runner.is_guest = True
@@ -2871,7 +2888,12 @@ def unrolled_run(
                 # trio.run(deterministic=True). Uses per-runner RNG for
                 # isolated, reproducible execution (e.g., workflow engines).
                 batch.sort(key=lambda t: t._counter)
-                runner._random.shuffle(batch)
+                if not runner.fifo:
+                    # Shuffle for reproducible-but-randomized ordering
+                    runner._random.shuffle(batch)
+                else:
+                    # FIFO mode: reverse so pop() yields tasks in creation order
+                    batch.reverse()
             elif _ALLOW_DETERMINISTIC_SCHEDULING:
                 # Legacy Hypothesis integration: uses global RNG for backward
                 # compatibility with register_random(_r).
